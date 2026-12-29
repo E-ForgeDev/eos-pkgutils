@@ -1,17 +1,23 @@
+mod replace;
+
 use std::{
     cell::RefCell,
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
-use pkgar::{MergedTransaction, PackageFile, Transaction};
+use pkgar::{ext::EntryExt, MergedTransaction, PackageFile, Transaction};
 use pkgar_core::{PackageSrc, PublicKey};
 
+use self::replace::Installed;
 use super::{Backend, Error};
 use crate::{
+    atomic::write_atomic,
     backend::wrap_io_err,
     callback::Callback,
+    catalog::Catalog,
     package::{RemotePackage, Repository},
     package_state::PackageState,
     repo_manager::RepoManager,
@@ -35,6 +41,28 @@ pub struct PkgarBackend {
     /// R-703 legacy/dev behaviour (warn, do not enforce) applies and we must not keep
     /// re-reading the key file for every package.
     verified_index: RefCell<Option<Option<Repository>>>,
+    /// The index as downloaded and checked, so one run works from one snapshot.
+    index: RefCell<Option<Repository>>,
+    /// `catalog.toml` and the remote it came from, checked against that index.
+    catalog: RefCell<Option<(Catalog, RemoteName)>>,
+    /// Changes under `PACKAGES_HEAD_DIR`, made only once the files are in place.
+    pending_heads: Vec<HeadChange>,
+    /// Files of removed packages and of the replaced versions. They go last: a file that moved
+    /// from one package to another in the same run must not be deleted after it was written.
+    obsolete: Installed,
+    /// Every file of every installed package, read when the first upgrade needs it
+    installed_files: Option<Installed>,
+    /// Paths that the packages of this run contain
+    provided: HashSet<PathBuf>,
+}
+
+/// Extension of a head file whose package is not in place yet
+const NEW_HEAD: &str = "pkgar_head.new";
+
+enum HeadChange {
+    /// Rename the first path over the second
+    Replace(PathBuf, PathBuf),
+    Remove(PathBuf),
 }
 
 impl PkgarBackend {
@@ -60,6 +88,12 @@ impl PkgarBackend {
             keys_synced: false,
             callback,
             verified_index: RefCell::new(None),
+            index: RefCell::new(None),
+            catalog: RefCell::new(None),
+            pending_heads: Vec::new(),
+            obsolete: Installed::default(),
+            installed_files: None,
+            provided: HashSet::new(),
         })
     }
 
@@ -92,25 +126,24 @@ impl PkgarBackend {
     }
 
     /// R-703: verify `repo.toml`'s hybrid signature (ed25519 layer) against the
-    /// in-image-pinned key. If no key is pinned (legacy/dev repo) we proceed with
-    /// a loud warning — per-package pkgar ed25519 signatures are still enforced —
-    /// but once a key is pinned a missing/invalid signature is a hard failure.
+    /// in-image-pinned key. A missing key is refused like a wrong one: a warning on a system
+    /// that updates itself is a warning nobody reads.
     fn verify_repo_manifest(&self, manifest: &[u8]) -> Result<(), Error> {
-        let pinned = match self.pinned_manifest_key() {
-            Some(k) => k,
-            None => {
-                let key_path = self.install_path.join(crate::REPO_SIGN_PUBKEY_PATH);
-                eprintln!(
-                    "pkg: WARNING — no pinned repo-manifest key at {}; repo.toml is NOT signature-verified (R-703).",
-                    key_path.display()
-                );
+        let Some(pinned) = self.pinned_manifest_key() else {
+            if self.repo_manager.allow_unsigned_index {
                 return Ok(());
             }
+            return Err(Error::RepoManifestKeyMissing(
+                self.install_path.join(crate::REPO_SIGN_PUBKEY_PATH),
+            ));
         };
         let (sig_toml, _) = self
             .repo_manager
             .download_to_string("repo.toml.sig")
-            .map_err(|_| Error::RepoManifestUnsigned)?;
+            .map_err(|err| match err {
+                Error::ValidRepoNotFound => Error::RepoManifestUnsigned,
+                other => other,
+            })?;
         crate::manifest_sig::verify_manifest_ed25519(&pinned, manifest, &sig_toml)
             .map_err(Error::RepoManifestSigInvalid)
     }
@@ -198,18 +231,19 @@ impl PkgarBackend {
     }
 
     /// V2-MS15: advance the watermark. Never lowers it -- that is the whole point.
-    fn record_manifest_serial(&self, serial: u64) {
+    fn record_manifest_serial(&self, serial: u64) -> Result<(), Error> {
         let (mark, _) = self.freshness_state();
         if serial <= mark {
-            return;
+            return Ok(());
         }
         let path = self.install_path.join(REPO_STATE_PATH);
         if let Some(dir) = path.parent() {
-            let _ = fs::create_dir_all(dir);
+            fs::create_dir_all(dir).map_err(wrap_io_err!(dir, "Creating dir"))?;
         }
-        // Best effort: a read-only sysroot must not stop an install, it just means the
-        // machine keeps the watermark it already had.
-        let _ = fs::write(&path, format!("serial = {serial}\n"));
+        // An error, not a shrug: `new` has already written next to this file, so a failure here
+        // means the watermark silently stops moving and a replayed index goes unnoticed.
+        write_atomic(&path, format!("serial = {serial}\n").as_bytes())
+            .map_err(wrap_io_err!(&path, "Writing"))
     }
 
     fn remove_package_head(&mut self, package: &PackageName) -> Result<(), Error> {
@@ -218,26 +252,91 @@ impl PkgarBackend {
             .join(crate::PACKAGES_HEAD_DIR)
             .join(format!("{package}.pkgar_head"));
 
-        fs::remove_file(&path).map_err(wrap_io_err!(&path, "Removing file"))?;
+        self.pending_heads.push(HeadChange::Remove(path));
         Ok(())
     }
 
+    /// Not only the package being upgraded: a file can move from one package to another.
+    fn installed_files(&mut self) -> Result<Installed, Error> {
+        if let Some(installed) = self.installed_files.take() {
+            return Ok(installed);
+        }
+        let mut installed = Installed::default();
+        for (name, state) in &self.packages.installed {
+            let Some(remote) = self.packages.pubkeys.get(&state.remote) else {
+                continue;
+            };
+            // An upgrade cut short by a power loss leaves its new head file behind. Files it did
+            // write are ours too, not a local change.
+            let head = self.head_path(name);
+            for path in [head.with_extension(NEW_HEAD), head] {
+                // A metapackage has no head. A damaged one stops the upgrade of its own package.
+                if let Ok(mut head) = PackageFile::new(&path, &remote.pkey) {
+                    installed.add(head.read_entries()?)?;
+                }
+            }
+        }
+        Ok(installed)
+    }
+
+    fn head_path(&self, package: &PackageName) -> PathBuf {
+        self.install_path
+            .join(crate::PACKAGES_HEAD_DIR)
+            .join(format!("{package}.pkgar_head"))
+    }
+
     fn create_head(
-        &self,
+        &mut self,
         archive_path: &Path,
         package: &PackageName,
         pubkey: &PublicKey,
     ) -> Result<(), Error> {
-        // creates a head file
-        let head_path = self
-            .install_path
-            .join(crate::PACKAGES_HEAD_DIR)
-            .join(format!("{package}.pkgar_head"));
+        // Written beside its final name; `apply_pending_heads` moves it once the files are in
+        // place. Written directly, an aborted upgrade left the head of a version that was never
+        // installed.
+        let head_path = self.head_path(package);
 
         let mut package = PackageFile::new(archive_path, &pubkey)?;
-        package.split(&head_path, None::<&Path>)?;
+        let new_path = head_path.with_extension(NEW_HEAD);
+        package.split(&new_path, None::<&Path>)?;
+        self.pending_heads
+            .push(HeadChange::Replace(new_path, head_path));
 
         Ok(())
+    }
+
+    fn apply_pending_heads(&mut self) -> Result<(), Error> {
+        for change in self.pending_heads.drain(..) {
+            match change {
+                HeadChange::Replace(from, to) => {
+                    fs::rename(&from, &to).map_err(wrap_io_err!(&to, "Renaming"))?
+                }
+                HeadChange::Remove(path) => {
+                    fs::remove_file(&path).map_err(wrap_io_err!(&path, "Removing file"))?
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The catalog entry for a package, from the snapshot this run works with.
+    fn catalog_package(&self, name: &PackageName) -> Result<RemotePackage, Error> {
+        let index = Backend::get_repository_detail(self)?;
+        if self.catalog.borrow().is_none() {
+            let (text, remote) = match self.repo_manager.download_to_string("catalog.toml") {
+                Ok(found) => found,
+                Err(Error::ValidRepoNotFound) => return Err(Error::RepoCatalogMissing),
+                Err(err) => return Err(err),
+            };
+            let catalog = Catalog::verified(&index, &text)?;
+            *self.catalog.borrow_mut() = Some((catalog, remote));
+        }
+        let cache = self.catalog.borrow();
+        let (catalog, remote) = cache.as_ref().ok_or(Error::RepoCatalogMissing)?;
+        Ok(RemotePackage {
+            package: catalog.package(&index, name)?,
+            remote: remote.clone(),
+        })
     }
 
     fn sync_keys(&mut self) -> Result<(), Error> {
@@ -377,8 +476,8 @@ impl Backend for PkgarBackend {
         // Error::RepoNotLoaded already exists for exactly this ("Public key for {0:?} is not
         // available") and sync_keys() below already returns it, so this reports the same
         // failure in the same words rather than inventing a second vocabulary for it.
-        let pubkey = require_pubkey(&repo)?;
-        let mut pkg = PackageFile::new(&local_path, pubkey)?;
+        let pubkey = *require_pubkey(repo)?;
+        let mut pkg = PackageFile::new(&local_path, &pubkey)?;
         // R-V2-MS13: bind these bytes to the pinned manifest key before anything is
         // extracted. Metapackages never reach this line -- they return above on an empty
         // version -- which is deliberate: they have no .pkgar, and repo.toml carries their
@@ -386,8 +485,11 @@ impl Backend for PkgarBackend {
         // when a package toml has no `blake3`), so hashing them is meaningless.
         self.enforce_manifest_blake3(&package.package.name, &pkg)?;
         self.callback.borrow_mut().install_extract(&package);
+        for entry in pkg.read_entries()? {
+            self.provided.insert(entry.check_path()?.to_path_buf());
+        }
         let install = Transaction::install(&mut pkg, &self.install_path)?;
-        self.create_head(&local_path, &package.package.name, pubkey)?;
+        self.create_head(&local_path, &package.package.name, &pubkey)?;
         self.add_transaction(install, Some(&pkg));
         Ok(())
     }
@@ -399,8 +501,8 @@ impl Backend for PkgarBackend {
         self.sync_keys()?;
 
         let mut pkg = self.get_package_head(&package)?;
-        let remove = Transaction::remove(&mut pkg, &self.install_path)?;
-        self.add_transaction(remove, Some(&pkg));
+        self.obsolete.add(pkg.read_entries()?)?;
+        self.commits.get_or_insert_with(MergedTransaction::new);
 
         self.remove_package_head(&package)?;
 
@@ -418,17 +520,36 @@ impl Backend for PkgarBackend {
         // R-F06: same as install() above -- a missing remote key gets reported, not
         // panicked on. Upgrade is the worse place to abort: it can leave the machine on the
         // old version with nothing said about why the new one never arrived.
-        let pubkey = require_pubkey(&repo)?;
-        let mut pkg2 = PackageFile::new(&local_path, pubkey)?;
+        let pubkey = *require_pubkey(repo)?;
+        let mut pkg2 = PackageFile::new(&local_path, &pubkey)?;
         // R-V2-MS13: same gate as install(), on the replacement bytes.
         self.enforce_manifest_blake3(name, &pkg2)?;
-        let update = Transaction::replace(&mut pkg, &mut pkg2, &self.install_path)?;
-        self.create_head(&local_path, &name, pubkey)?;
+        let old_entries = pkg.read_entries()?;
+        let new_entries = pkg2.read_entries()?;
+        let installed = self.installed_files()?;
+        for entry in &new_entries {
+            self.provided.insert(entry.check_path()?.to_path_buf());
+        }
+        let (write, kept) = installed.changed(&self.install_path, new_entries)?;
+        self.installed_files = Some(installed);
+        for path in kept {
+            eprintln!("{name}: keeping {path:?}, it was changed on this system");
+        }
+        self.obsolete.add(old_entries)?;
+        let update = Transaction::install_with_entries(&mut pkg2, write, &self.install_path, true)?;
+        self.create_head(&local_path, name, &pubkey)?;
         self.add_transaction(update, Some(&pkg));
         Ok(())
     }
 
     fn get_package_detail(&self, package: &PackageName) -> Result<RemotePackage, Error> {
+        // A network source is described by the signed catalog. The per-package file is left for
+        // sources nothing signs: an image build, or a caller that asked for it.
+        let has_remotes = !self.repo_manager.remotes.is_empty();
+        let has_key = self.pinned_manifest_key().is_some();
+        if has_remotes && (has_key || !self.repo_manager.allow_unsigned_index) {
+            return self.catalog_package(package);
+        }
         let (toml, remote) = self.repo_manager.get_package_toml(package)?;
         Ok(RemotePackage {
             package: Package::from_toml(&toml)?,
@@ -445,6 +566,9 @@ impl Backend for PkgarBackend {
 
     /// TODO: Multiple repository support
     fn get_repository_detail(&self) -> Result<Repository, Error> {
+        if let Some(index) = self.index.borrow().as_ref() {
+            return Ok(index.clone());
+        }
         let repo_str = PackageName::new("repo".to_string())?;
         let (toml, _) = self.repo_manager.get_package_toml(&repo_str)?;
         // R-703: authenticate the package index before trusting it.
@@ -455,7 +579,8 @@ impl Backend for PkgarBackend {
         // bytes nobody vouched for.
         let (watermark, now) = self.freshness_state();
         check_manifest_freshness(repo.serial, repo.expires, watermark, now)?;
-        self.record_manifest_serial(repo.serial);
+        self.record_manifest_serial(repo.serial)?;
+        *self.index.borrow_mut() = Some(repo.clone());
         Ok(repo)
     }
 
@@ -489,6 +614,13 @@ impl Backend for PkgarBackend {
         }
         self.callback.borrow_mut().commit_end();
 
+        let removed = self
+            .obsolete
+            .remove_obsolete(&self.install_path, &self.provided)?;
+        self.obsolete = Installed::default();
+        self.installed_files = None;
+        self.provided.clear();
+        self.apply_pending_heads()?;
         self.packages = new_state;
         for (k, v) in &self.repo_manager.remote_map {
             let Some(pubkey) = v.pubkey else {
@@ -500,7 +632,7 @@ impl Backend for PkgarBackend {
         self.packages
             .to_sysroot(&self.install_path)
             .map_err(wrap_io_err!(&self.install_path, "Writing"))?;
-        Ok(transaction.total_committed())
+        Ok(transaction.total_committed() + removed)
     }
 
     fn abort_state(&mut self) -> Result<usize, Error> {
@@ -520,10 +652,16 @@ impl Backend for PkgarBackend {
             }
         }
         self.callback.borrow_mut().abort_end();
+        self.obsolete = Installed::default();
+        self.provided.clear();
+        for change in self.pending_heads.drain(..) {
+            if let HeadChange::Replace(new_path, _) = change {
+                let _ = fs::remove_file(new_path);
+            }
+        }
         Ok(transaction.total_committed())
     }
 }
-
 
 #[cfg(test)]
 mod rf06_tests {
@@ -557,10 +695,12 @@ mod rf06_tests {
     #[test]
     fn present_pubkey_is_returned() {
         let r = remote(Some([7u8; 32]));
-        assert!(require_pubkey(&r).is_ok(), "a remote with a key must succeed");
+        assert!(
+            require_pubkey(&r).is_ok(),
+            "a remote with a key must succeed"
+        );
     }
 }
-
 
 #[cfg(test)]
 mod v2ms13_tests {

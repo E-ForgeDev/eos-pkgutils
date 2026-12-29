@@ -101,6 +101,13 @@ impl Library {
                     vacant_entry.insert(p).clone()
                 }
             };
+            if let Some(installed) = self.package_state.installed.get(p) {
+                refuse_downgrade(
+                    p,
+                    &installed.time_identifier,
+                    &premote.package.time_identifier,
+                )?;
+            }
             self.callback.borrow_mut().fetch_package_increment(1, 0);
             pinfos.push(premote);
         }
@@ -267,5 +274,41 @@ impl Library {
             package,
             remote,
         })
+    }
+}
+
+/// R-704: refuse a build older than the installed one.
+///
+/// The index cannot be replayed (V2-MS15), but a new index can still list an old build by
+/// mistake, and a known hole would come back with a valid signature. Only two complete UTC
+/// timestamps are compared; a package installed by an older `pkg` has none and may update.
+fn refuse_downgrade(package: &PackageName, installed: &str, offered: &str) -> Result<(), Error> {
+    let complete = |t: &str| t.len() == "2026-01-01T00:00:00Z".len() && t.ends_with('Z');
+    if complete(installed) && complete(offered) && offered < installed {
+        return Err(Error::PackageDowngrade {
+            package: package.clone(),
+            installed: installed.to_string(),
+            offered: offered.to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_older_build_is_refused() {
+        let name = PackageName::new("bash").unwrap();
+        let check = |installed, offered| refuse_downgrade(&name, installed, offered).is_ok();
+        let (old, new) = ("2026-08-28T18:52:01Z", "2026-12-29T03:23:33Z");
+        assert!(check(old, new));
+        assert!(check(new, new));
+        assert!(!check(new, old));
+        // Nothing to compare with: installed by an older pkg, or not a UTC timestamp.
+        assert!(check("", old));
+        assert!(check(new, ""));
+        assert!(check(new, "2026-08-28"));
     }
 }

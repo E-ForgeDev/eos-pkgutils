@@ -51,6 +51,20 @@ pub enum Error {
         "repo.toml manifest is unsigned but a manifest key is pinned (R-703); refusing to trust it"
     )]
     RepoManifestUnsigned,
+    #[error("no usable repo.toml key at {0:?}; refusing to install from the network without one")]
+    RepoManifestKeyMissing(PathBuf),
+    #[error("the signed repo.toml names no catalog; this repository was published by an old tool")]
+    RepoCatalogMissing,
+    #[error("catalog.toml does not match the signed repo.toml: expected {expected}, got {actual}")]
+    RepoCatalogMismatch { expected: String, actual: String },
+    #[error(
+        "package {package:?} would go back from the build of {installed} to the one of {offered}"
+    )]
+    PackageDowngrade {
+        package: PackageName,
+        installed: String,
+        offered: String,
+    },
     #[error("repo.toml manifest signature invalid: {0}")]
     RepoManifestSigInvalid(&'static str),
     /// V2-MS15: the index is older than one this machine has already accepted.

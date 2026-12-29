@@ -32,6 +32,9 @@ pub struct InstallState {
     #[serde(skip_serializing)]
     pub network_size: u64,
     pub storage_size: u64,
+    /// when the installed build was made; empty if an older `pkg` installed it
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub time_identifier: String,
     pub dependencies: BTreeSet<PackageName>,
     pub dependents: BTreeSet<PackageName>,
 }
@@ -49,6 +52,7 @@ impl InstallState {
             manual,
             network_size: pkg.network_size,
             storage_size: pkg.storage_size,
+            time_identifier: pkg.time_identifier.clone(),
             dependencies: pkg.depends.iter().cloned().collect(),
             dependents,
         }
@@ -70,10 +74,14 @@ impl PackageState {
         let packages_path = install_path.as_ref().join(crate::PACKAGES_TOML_PATH);
 
         match std::fs::read_to_string(&packages_path) {
+            // Even a system with no packages writes the `protected` list, so an empty file is
+            // damage. Reading it as "nothing installed" would hide that and then save it.
+            Ok(toml) if toml.trim().is_empty() => Err(PackageError::StateEmpty(packages_path)),
             Ok(toml) => {
                 toml::from_str(&toml).map_err(|e| PackageError::Parse(e, Some(packages_path)))
             }
-            Err(_) => Ok(PackageState::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PackageState::default()),
+            Err(e) => Err(PackageError::FileError(e.raw_os_error(), packages_path)),
         }
     }
 
@@ -92,7 +100,7 @@ impl PackageState {
         if !packages_dir.is_dir() {
             std::fs::create_dir_all(packages_dir)?;
         }
-        std::fs::write(&packages_path, self.to_toml())
+        crate::atomic::write_atomic(&packages_path, self.to_toml().as_bytes())
     }
 
     // mutably add valid packages to the graph.
@@ -160,7 +168,13 @@ impl PackageState {
                 (
                     existing.manual,
                     existing.dependents.clone(),
-                    existing.remote.clone(),
+                    // The head of a new build is signed with the key of where it came from. Kept
+                    // under the old name, it would be checked with the wrong key next time.
+                    if existing.blake3 == pkg.blake3 {
+                        existing.remote.clone()
+                    } else {
+                        rpkg.remote.to_string()
+                    },
                 )
             } else {
                 (
@@ -389,6 +403,39 @@ mod tests {
             pubkeys: BTreeMap::new(),
             installed: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn an_update_from_another_remote_changes_the_remote() {
+        let package = |remote: &str, blake3: &str| RemotePackage {
+            remote: remote.into(),
+            package: Package {
+                name: PackageName::new("app").unwrap(),
+                blake3: blake3.into(),
+                ..Default::default()
+            },
+        };
+        let mut state = PackageState::default();
+        state.install(&[package("local", "aa")]);
+        state.install(&[package("channel", "aa")]);
+        assert_eq!(state.installed["app"].remote, "local");
+        state.install(&[package("channel", "bb")]);
+        assert_eq!(state.installed["app"].remote, "channel");
+    }
+
+    /// An empty list means damage. Read as "nothing installed", it would be saved as the truth.
+    #[test]
+    fn an_empty_or_damaged_list_is_an_error() {
+        let root = std::env::temp_dir().join(format!("pkg_test_state.{}", std::process::id()));
+        let path = root.join(crate::PACKAGES_TOML_PATH);
+        assert!(PackageState::from_sysroot(&root).is_ok(), "no list yet");
+        PackageState::default().to_sysroot(&root).unwrap();
+        assert!(PackageState::from_sysroot(&root).is_ok());
+        for damaged in ["", "[installed.app\nremote"] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(PackageState::from_sysroot(&root).is_err(), "{damaged:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

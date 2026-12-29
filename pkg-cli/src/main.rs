@@ -1,4 +1,9 @@
-use std::{cell::RefCell, io, process, rc::Rc};
+use std::{
+    cell::RefCell,
+    io,
+    process::{self, ExitCode},
+    rc::Rc,
+};
 
 use clap::{Parser, Subcommand};
 use pkg::{
@@ -100,7 +105,7 @@ fn process_packages(input: Vec<String>, library: &mut Library, all: bool) -> Vec
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     let mut args = Cli::parse();
     let mut callback = IndicatifCallback::new();
 
@@ -146,9 +151,11 @@ fn main() {
             // TODO: ask to rerun as sudo
             eprintln!("Hint: You may need root privileges. Try running with 'sudo'.");
         }
-        // TODO: this hanging the terminal
-        // process::exit(1);
+        // Returned rather than process::exit, so that everything is dropped first. A script or
+        // a window that starts `pkg` has no other way to learn that it failed.
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
 
 fn report_error(color_support_stderr: bool, err: &Error) {

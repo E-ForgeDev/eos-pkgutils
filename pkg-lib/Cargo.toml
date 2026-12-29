@@ -16,6 +16,11 @@ name = "integration_test"
 path = "tests/integration_test.rs"
 required-features = ["library"]
 
+[[test]]
+name = "signed_channel"
+path = "tests/signed_channel.rs"
+required-features = ["library"]
+
 [dependencies]
 hex = { version = "0.4", features = ["serde"] }
 indicatif = { version = "0.17", optional = true }
@@ -23,6 +28,10 @@ pkgar = { version = "0.2.2", optional = true }
 pkgar-core = { version = "0.2.2", optional = true }
 # R-703: verify the repo.toml manifest signature (ed25519 layer) on-device.
 ed25519-dalek = { version = "2", optional = true }
+# Binds catalog.toml to the signed repo.toml.
+sha2 = { version = "0.10", optional = true }
+# Tells an installed file from a locally changed one; the same version pkgar uses.
+blake3 = { version = "1.8", default-features = false, features = ["std"], optional = true }
 # to avoid conflict with libcosmic
 futures-channel = { version = "0.3.32", optional = true }
 serde = "1"
@@ -34,7 +43,10 @@ toml = "0.8.2"
 [features]
 default = ["library"]
 indicatif = ["dep:indicatif", "library"]
-library = ["pkgar", "pkgar-core", "ed25519-dalek", "reqwest", "futures-channel"]
+library = ["pkgar", "pkgar-core", "ed25519-dalek", "sha2", "blake3", "reqwest", "futures-channel"]
+
+[dev-dependencies]
+pkgar-keys = "0.2.2"
 
 [dependencies.reqwest]
 version = "0.12"
