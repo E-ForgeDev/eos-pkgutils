@@ -1,5 +1,10 @@
+mod atomic;
 pub mod backend;
 pub mod callback;
+#[cfg(feature = "library")]
+mod catalog;
+#[cfg(feature = "library")]
+pub use catalog::Catalog;
 #[cfg(feature = "library")]
 pub use library::Library;
 #[cfg(feature = "library")]

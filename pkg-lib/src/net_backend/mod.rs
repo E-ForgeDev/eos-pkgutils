@@ -21,6 +21,9 @@ pub use reqwest_backend::ReqwestBackend;
 #[cfg(feature = "library")]
 pub use reqwest_backend::ReqwestBackend as DefaultNetBackend;
 
+/// How many times in a row a download may break off without a single new byte.
+const MAX_STALLED_ATTEMPTS: u32 = 3;
+
 pub enum DownloadBackendWriter {
     ToFile(File),
     ToBuf(Vec<u8>),

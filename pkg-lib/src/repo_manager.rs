@@ -101,6 +101,9 @@ pub struct RepoManager {
     pub remote_map: BTreeMap<RemoteName, RemotePath>,
     pub download_path: PathBuf,
     pub download_backend: Rc<Box<dyn DownloadBackend>>,
+    /// Accept a remote whose index nothing signs. Off by default; for build hosts and tests that
+    /// use a repository without an E-OS key.
+    pub allow_unsigned_index: bool,
 
     pub callback: Rc<RefCell<dyn Callback>>,
 }
@@ -124,6 +127,7 @@ impl Clone for RepoManager {
             remote_map: self.remote_map.clone(),
             download_path: self.download_path.clone(),
             download_backend: self.download_backend.clone(),
+            allow_unsigned_index: self.allow_unsigned_index,
             callback: self.callback.clone(),
         }
     }
@@ -190,6 +194,7 @@ impl RepoManager {
             locals: Vec::new(),
             download_path: DOWNLOAD_DIR.into(),
             download_backend: Rc::new(download_backend),
+            allow_unsigned_index: false,
             callback: callback,
             remote_map: BTreeMap::new(),
         }
@@ -564,7 +569,8 @@ mod download_dir_tests {
         let link = dir.join("static.example.org_ncurses.pkgar");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        let err = create_file_nofollow(&link).expect_err("a symlink must not be opened for writing");
+        let err =
+            create_file_nofollow(&link).expect_err("a symlink must not be opened for writing");
         assert!(
             !target.exists(),
             "the link target was created, so the write followed the link: {err}"

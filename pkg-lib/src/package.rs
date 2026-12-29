@@ -397,6 +397,12 @@ pub struct Repository {
     /// machine with no usable clock loses this half and keeps only the ratchet.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub expires: u64,
+    /// SHA-256 of `catalog.toml`, which carries the versions, sizes and dependencies.
+    ///
+    /// The signature over this index therefore covers the catalog as well. Empty in an index
+    /// nobody published, and an older client ignores the field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub catalog_sha256: String,
 }
 
 impl Repository {
@@ -433,6 +439,8 @@ pub enum PackageError {
     Parse(toml::de::Error, Option<PathBuf>),
     #[error("Recursion limit reached while processing dependencies; tree: {0:?}")]
     Recursion(VecDeque<PackageName>),
+    #[error("{0:?} is empty, so the list of installed packages is lost; restore it from a backup")]
+    StateEmpty(PathBuf),
     #[error("Package {0:?} is missing one or more dependencies")]
     DependencyInvalid(PackageName),
 }
@@ -533,9 +541,15 @@ mod tests {
         // The forms the dot rule exists FOR keep working. Without these this test would pass just
         // as well with the dot handling deleted entirely.
         assert!(PackageName::new("foo".to_string()).is_ok());
-        assert!(PackageName::new("foo.bar".to_string()).is_ok(), "name.target must stay legal");
+        assert!(
+            PackageName::new("foo.bar".to_string()).is_ok(),
+            "name.target must stay legal"
+        );
         assert!(PackageName::new("a.b".to_string()).is_ok());
-        assert!(PackageName::new("foo.bar.baz".to_string()).is_err(), "two dots stay refused");
+        assert!(
+            PackageName::new("foo.bar.baz".to_string()).is_err(),
+            "two dots stay refused"
+        );
     }
 
     #[test]
@@ -691,6 +705,7 @@ mod v2_ms15_index_wire_format {
             outdated_packages: BTreeMap::new(),
             serial,
             expires,
+            catalog_sha256: String::new(),
         }
     }
 
@@ -702,7 +717,10 @@ mod v2_ms15_index_wire_format {
     fn a_real_serial_reaches_the_wire() {
         let out = toml::to_string(&repo(10172, 1_800_000_000)).unwrap();
         assert!(out.contains("serial = 10172"), "serial missing from: {out}");
-        assert!(out.contains("expires = 1800000000"), "expires missing from: {out}");
+        assert!(
+            out.contains("expires = 1800000000"),
+            "expires missing from: {out}"
+        );
     }
 
     /// Zero means "no freshness claim", and it has to travel as an ABSENT field rather than an
